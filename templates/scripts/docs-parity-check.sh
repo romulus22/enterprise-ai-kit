@@ -31,45 +31,50 @@ DRIFT_COUNT=0
 # 1. Проверить что все упомянутые в docs/ файлы пути существуют
 if [[ -d "$DOCS_DIR" ]]; then
   echo "── §1. File path references in $DOCS_DIR/*.md ──"
-  # Ищем backticks с похожими на пути строками (содержат / + расширение)
-  grep -rhoE '`[a-zA-Z0-9_./@-]+/[a-zA-Z0-9_.-]+\.(ts|js|md|yaml|yml|sh|sql|json)`' "$DOCS_DIR" \
-    | sort -u | tr -d '`' | while read -r path; do
+  # Process substitution чтобы DRIFT_COUNT не терялся в subshell
+  while read -r path; do
     [[ -z "$path" ]] && continue
-    # Пропускаем абсолютные пути и URL'ы
     [[ "$path" =~ ^/ ]] && continue
     [[ "$path" =~ ^http ]] && continue
     if [[ ! -e "$path" ]]; then
       echo "  ⚠️  documented but missing: $path"
       DRIFT_COUNT=$((DRIFT_COUNT + 1))
     fi
-  done
+  done < <(grep -rhoE '`[a-zA-Z0-9_./@-]+/[a-zA-Z0-9_.-]+\.(ts|js|md|yaml|yml|sh|sql|json)`' "$DOCS_DIR" 2>/dev/null | sort -u | tr -d '`')
   echo ""
 fi
 
 # 2. Проверить что все ADR ссылки (ADR-XXXX) имеют соответствующий файл
 if [[ -d "$ADR_DIR" ]]; then
   echo "── §2. ADR references ──"
-  grep -rhoE 'ADR-[0-9]{4}' "$DOCS_DIR" "$ADR_DIR" 2>/dev/null \
-    | sort -u | while read -r adr_ref; do
-    # Конвертируем ADR-0001 → adr-0001
+  while read -r adr_ref; do
+    [[ -z "$adr_ref" ]] && continue
     adr_num="${adr_ref#ADR-}"
     if ! ls "$ADR_DIR"/adr-${adr_num}-*.md >/dev/null 2>&1; then
       echo "  ⚠️  referenced but not found: $adr_ref"
       DRIFT_COUNT=$((DRIFT_COUNT + 1))
     fi
-  done
+  done < <(grep -rhoE 'ADR-[0-9]{4}' "$DOCS_DIR" "$ADR_DIR" 2>/dev/null | sort -u)
   echo ""
 fi
 
 # 3. Sanity check: STATE.md упоминает текущую фазу — есть ли SUBPLAN под неё?
 if [[ -f ".planning/STATE.md" ]]; then
   echo "── §3. STATE.md → SUBPLAN sanity ──"
-  ACTIVE_PHASE=$(grep -oE 'active_phase:\s*["]?[A-Z0-9.-]+' .planning/STATE.md 2>/dev/null | head -1 | sed 's/.*:\s*"*//')
+  # Извлекаем active_phase из YAML frontmatter, очищаем кавычки/пробелы
+  ACTIVE_PHASE=$(awk -F': *' '/^active_phase:/ {gsub(/["'\''[:space:]]/, "", $2); print $2; exit}' .planning/STATE.md)
   if [[ -n "${ACTIVE_PHASE:-}" && "$ACTIVE_PHASE" != "null" ]]; then
-    SUBPLAN_PATTERN=".planning/stages/${ACTIVE_PHASE%%.*}/SUBPLAN*${ACTIVE_PHASE}*.md"
-    if ! ls $SUBPLAN_PATTERN >/dev/null 2>&1; then
-      echo "  ⚠️  STATE.md active_phase=$ACTIVE_PHASE — но SUBPLAN не найден ($SUBPLAN_PATTERN)"
+    # Ищем SUBPLAN рекурсивно — файл содержит active_phase в имени
+    FOUND=$(find .planning/stages -type f -name "SUBPLAN*${ACTIVE_PHASE}*.md" 2>/dev/null | head -1)
+    if [[ -z "$FOUND" ]]; then
+      # Fallback: SUBPLAN.md в директории содержащей active_phase
+      FOUND=$(find .planning/stages -type f -path "*${ACTIVE_PHASE}*/SUBPLAN*.md" 2>/dev/null | head -1)
+    fi
+    if [[ -z "$FOUND" ]]; then
+      echo "  ⚠️  STATE.md active_phase=$ACTIVE_PHASE — SUBPLAN не найден в .planning/stages/"
       DRIFT_COUNT=$((DRIFT_COUNT + 1))
+    else
+      echo "  ✅ STATE.md active_phase=$ACTIVE_PHASE → $FOUND"
     fi
   fi
   echo ""
